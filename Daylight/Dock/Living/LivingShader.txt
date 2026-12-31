@@ -1,0 +1,495 @@
+// Metal, kept as text and compiled when the app opens, so that building Daylight
+// doesn't need Xcode's separate Metal toolchain.
+#include <metal_stdlib>
+using namespace metal;
+
+// Draws one animal as a solid made of soft shapes that melt into each other, looked at
+// straight along z. Everything has already been turned toward the camera.
+
+struct Shape {
+    float4 a;      // one end, and its radius
+    float4 b;      // the other end and its radius, or the three radii of an ellipsoid
+    float4 back;   // color on the side facing up; w: which kind, 0 limb, 1 ellipsoid, 2 box, 3 cone cut flat
+    float4 belly;  // color on the side facing down; w: how softly it joins the rest
+    float4 look;   // pattern, shine, length of fur, strength of the pattern
+    float4 u;      // for an ellipsoid, which way its first radius points; w: pattern phase
+    float4 v;      // and its second; w: see-through
+};
+
+struct Scene {
+    float4 frame;  // center x, y, half width, half height, in units
+    float4 light;  // direction, and how strong
+    float4 warm;   // color of the light
+    float4 sky;    // color from above; w: number of shapes
+    float4 ground; // color bounced from below; w: size of a pixel
+    float4 place;  // how dark its shadow is, how wide, where the water is, whether there is any
+};
+
+struct Corner { float4 position [[position]]; float2 place; };
+
+vertex Corner livingCorner(uint id [[vertex_id]], constant Scene &scene [[buffer(1)]]) {
+    float2 corner = float2(id & 1, id >> 1) * 2 - 1;
+    return { float4(corner, 0, 1), scene.frame.xy + corner * scene.frame.zw };
+}
+
+static float hash(float2 p) { p = fract(p * float2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
+static float noise(float2 p) {
+    float2 i = floor(p), f = fract(p);
+    f = f * f * (3 - 2 * f);
+    return mix(mix(hash(i), hash(i + float2(1, 0)), f.x), mix(hash(i + float2(0, 1)), hash(i + 1), f.x), f.y);
+}
+
+static float limb(float3 p, constant Shape &s, thread float &along) {
+    float3 ba = s.b.xyz - s.a.xyz, pa = p - s.a.xyz;
+    float l2 = max(dot(ba, ba), 1e-6);
+    along = clamp(dot(pa, ba) / l2, 0.0, 1.0);
+    // Close enough to a true tapered capsule for shapes this gentle.
+    float t = smoothstep(0.0, 1.0, along) * 0.35 + along * 0.65;
+    return length(pa - ba * along) - mix(s.a.w, s.b.w, t);
+}
+
+static float3 inside(float3 p, constant Shape &s) {
+    float3 q = p - s.a.xyz, w = cross(s.u.xyz, s.v.xyz);
+    return float3(dot(q, s.u.xyz), dot(q, s.v.xyz), dot(q, w));
+}
+
+static float ellipsoid(float3 p, constant Shape &s) {
+    float3 q = inside(p, s), r = s.b.xyz;
+    float k0 = length(q / r), k1 = length(q / (r * r));
+    return k1 < 1e-5 ? -min(r.x, min(r.y, r.z)) : k0 * (k0 - 1) / k1;
+}
+
+/// `b` holds half its size, and how round its edges are.
+static float box(float3 p, constant Shape &s) {
+    float3 q = abs(inside(p, s)) - s.b.xyz + s.b.w;
+    return length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0) - s.b.w;
+}
+
+/// Stands along its own y. `b` holds its lower and upper radius, half its height, and how round its edges are.
+static float cone(float3 p, constant Shape &s) {
+    float3 l = inside(p, s);
+    float round = s.b.w, r1 = s.b.x - round, r2 = s.b.y - round, h = s.b.z - round;
+    float2 q = float2(length(l.xz), l.y), k1 = float2(r2, h), k2 = float2(r2 - r1, 2 * h);
+    float2 ca = float2(q.x - min(q.x, q.y < 0 ? r1 : r2), abs(q.y) - h), cb = q - k1 + k2 * saturate(dot(k1 - q, k2) / dot(k2, k2));
+    return (cb.x < 0 && ca.y < 0 ? -1.0 : 1.0) * sqrt(min(dot(ca, ca), dot(cb, cb))) - round;
+}
+
+static float distanceTo(float3 p, constant Shape &s) {
+    float along;
+    if (s.back.w < 0.5) return limb(p, s, along);
+    if (s.back.w < 1.5) return ellipsoid(p, s);
+    return s.back.w < 2.5 ? box(p, s) : cone(p, s);
+}
+
+struct Near { uint index[16]; uint count; };
+
+static float field(float3 p, constant Shape *shapes, thread const Near &near) {
+    float d = 1e3;
+    for (uint i = 0; i < near.count; i++) {
+        constant Shape &s = shapes[near.index[i]];
+        float e = distanceTo(p, s), k = s.belly.w;
+        if (k < 0.0005) { d = min(d, e); continue; }
+        float h = clamp(0.5 + 0.5 * (d - e) / k, 0.0, 1.0);
+        d = mix(d, e, h) - k * h * (1 - h);
+    }
+    return d;
+}
+
+struct Skin { float3 color; float shine; float fur; float clear; float2 grain; float3 bump; };
+
+/// Color of one shape at a point on it.
+static Skin skinOf(float3 p, float3 n, constant Shape &s) {
+    Skin skin;
+    skin.bump = 0;
+    float2 at; // along, around
+    float up = n.y;
+    if (s.back.w < 0.5) {
+        float along;
+        limb(p, s, along);
+        float3 axis = normalize(s.b.xyz - s.a.xyz + 1e-5), side = normalize(cross(axis, float3(0, 0, 1)) + 1e-5), out = normalize(p - mix(s.a.xyz, s.b.xyz, along) + 1e-5);
+        at = float2(along * length(s.b.xyz - s.a.xyz) + s.u.w, atan2(dot(out, cross(axis, side)), dot(out, side)));
+    } else if (s.back.w < 1.5) {
+        at = (inside(p, s) / s.b.xyz).xy;
+    } else {
+        at = inside(p, s).xy;
+    }
+    float shade = smoothstep(-0.55, 0.35, up);
+    skin.color = mix(s.belly.xyz, s.back.xyz, shade);
+    int pattern = int(s.look.x + 0.5);
+    if (pattern == 1) {
+        // Tabby: bars across the limb that thin out toward the belly.
+        float2 q = s.back.w < 0.5 ? at : float2(at.x * s.b.x * 1.5, at.y);
+        float wobble = noise(q * float2(9, 1.7)) * 1.5;
+        float bars = smoothstep(0.25, 0.80, sin(q.x * 78 + wobble * 2.2) * 0.5 + 0.5);
+        skin.color = mix(skin.color, s.back.xyz * float3(0.42, 0.27, 0.16), bars * s.look.w * smoothstep(-0.40, 0.35, up));
+    } else if (pattern == 2) {
+        // Monarch: orange cells between dark veins, a dark edge with white dots.
+        float r = length(at), a = atan2(at.y, at.x);
+        float veins = smoothstep(0.86, 0.97, abs(cos(a * 3.5 + 0.3))) * smoothstep(0.12, 0.3, r);
+        float edge = smoothstep(0.70, 0.79, r + 0.04 * sin(a * 9));
+        float dots = edge * smoothstep(0.62, 0.8, sin(a * 15)) * smoothstep(0.78, 0.84, r) * (1 - smoothstep(0.90, 0.96, r));
+        skin.color = mix(mix(skin.color * (1.1 - 0.35 * r), float3(0.022, 0.013, 0.010), max(veins, edge)), float3(1), dots);
+    } else if (pattern == 3) {
+        // Clownfish: three white bands edged in black.
+        float band = min(min(abs(at.x - 0.50 - 0.08 * at.y * at.y), abs(at.x + 0.06 + 0.10 * cos(at.y * 2.6) - 0.04)), abs(at.x + 0.74));
+        float width = 0.105 - 0.03 * step(at.x, -0.5);
+        skin.color = mix(skin.color, float3(0.02), 1 - smoothstep(width + 0.035, width + 0.075, band));
+        skin.color = mix(skin.color, float3(0.95, 0.97, 1), 1 - smoothstep(width - 0.02, width + 0.02, band));
+    } else if (pattern == 4) {
+        // Blue tang: a black palette mark on blue, yellow behind.
+        float mark = smoothstep(0.02, 0.12, at.y + 0.12 - 0.5 * at.x * at.x) * (1 - smoothstep(0.62, 0.74, abs(at.x + 0.05)));
+        float eye = smoothstep(0.16, 0.24, length((at - float2(-0.12, 0.18)) * float2(0.8, 1.5)));
+        skin.color = mix(skin.color, float3(0.012, 0.014, 0.05), mark * eye);
+    } else if (pattern == 5) {
+        // Bands across a bee.
+        skin.color = mix(skin.color, float3(0.030, 0.016, 0.008), smoothstep(0.35, 0.65, sin(at.x * 11.5 + 1.1) * 0.5 + 0.5));
+    } else if (pattern == 6) {
+        // Bars of darker feathers.
+        skin.color *= 0.72 + 0.28 * smoothstep(0.25, 0.6, sin(at.x * 15 + at.y * 2) * 0.5 + 0.5);
+    }
+    else if (pattern == 7) {
+        // Calico: islands of ginger and black on white.
+        float2 q = s.back.w < 0.5 ? float2(at.x * 11 + s.look.w * 7, at.y * 0.9) : float2(at.x * 1.6 + s.look.w * 7, at.y * 1.6);
+        float ginger = smoothstep(0.50, 0.56, noise(q + 3.1)), black = smoothstep(0.57, 0.63, noise(q * 0.9 + 17.7));
+        float top = smoothstep(-0.35, 0.15, up);
+        skin.color = mix(skin.color, float3(0.80, 0.27, 0.045), ginger * top);
+        skin.color = mix(skin.color, float3(0.035, 0.026, 0.022), black * top);
+    }
+    else if (pattern == 8) {
+        // Planed wood: long grain, a knot here and there.
+        float3 q = inside(p, s);
+        float2 g = float2(q.x * 0.55, (q.y + q.z * 0.8) * 5.5);
+        g.y += 0.9 * noise(float2(q.x * 0.5, 3.0)) + 0.35 * noise(float2(q.x * 1.7, q.z * 2.0));
+        float rings = noise(float2(g.x * 1.2, g.y * 2.6)) * 0.6 + noise(float2(g.x * 3.0, g.y * 9.0)) * 0.4;
+        float line = smoothstep(0.42, 0.75, noise(float2(g.x * 2.0, g.y * 15.0)));
+        skin.color *= 0.80 + 0.36 * rings;
+        skin.color = mix(skin.color, skin.color * float3(0.66, 0.54, 0.42), line * 0.55);
+        skin.bump = float3(0, (noise(float2(g.x * 2.0, g.y * 15.0 + 0.4)) - noise(float2(g.x * 2.0, g.y * 15.0))) * 0.35, 0);
+    } else if (pattern == 9) {
+        // Cut fruit. Seen down its own y: rind, pith, and plump wet segments.
+        float3 q = inside(p, s);
+        float r = length(q.xz) / s.b.x, a = atan2(q.z, q.x) + s.u.w, count = 10.0, part = a / (2 * M_PI_F) * count, into = abs(fract(part) - 0.5) * 2;
+        float edge = (1 - into) * r * 0.34, segment = smoothstep(0.012, 0.045, edge) * smoothstep(0.835, 0.795, r) * smoothstep(0.075, 0.13, r);
+        float fibers = noise(float2(a * 26, r * 5)) * 0.6 + noise(float2(a * 60, r * 11 + 5)) * 0.4;
+        float3 pith = float3(1.0, 0.93, 0.76), pulp = s.belly.xyz * (0.78 + 0.62 * fibers) * (1.16 - 0.30 * r);
+        float face = smoothstep(0.55, 0.85, abs(dot(n, s.v.xyz)));
+        float3 cut = mix(pith, pulp, segment);
+        skin.color = mix(s.back.xyz * (0.86 + 0.28 * noise(at * 60)), cut, face * smoothstep(0.945, 0.915, r));
+        // Each segment swells between its walls.
+        float2 across = float2(-sin(a - s.u.w), cos(a - s.u.w)), outward = float2(cos(a - s.u.w), sin(a - s.u.w));
+        float lean = (fract(part) - 0.5) * 2;
+        float2 tilt = (across * lean * lean * lean * 0.85 + outward * (smoothstep(0.66, 0.83, r) * 0.7 - smoothstep(0.20, 0.09, r) * 0.6) + (fibers - 0.5) * 0.30) * segment * face;
+        skin.bump = s.u.xyz * tilt.x + cross(s.u.xyz, s.v.xyz) * tilt.y;
+        skin.shine = s.look.y * segment * face;
+        skin.fur = 0; skin.clear = s.v.w; skin.grain = at;
+        return skin;
+    } else if (pattern == 10) {
+        // A leaf: a pale rib down the middle, veins off to either side.
+        float rib = 1 - smoothstep(0.02, 0.07, abs(at.y)), veins = smoothstep(0.80, 0.98, cos((at.x - abs(at.y) * 0.55) * 21));
+        skin.color *= 0.84 + 0.32 * noise(at * 5 + s.a.xy * 3);
+        skin.color = mix(skin.color, skin.color * 1.55 + 0.02, max(rib, veins * 0.40));
+        skin.bump = s.v.xyz * (at.y > 0 ? 1 : -1) * 0.30 * (1 - rib) + s.u.xyz * veins * 0.12;
+    } else if (pattern == 11) {
+        // Panels of a balloon, by the way they face around it.
+        float3 q = inside(p, s);
+        float gore = atan2(q.z, q.x) / (2 * M_PI_F) * 12;
+        float which = fmod(floor(gore) + 24, 3);
+        skin.color = which < 0.5 ? s.back.xyz : which < 1.5 ? s.belly.xyz : float3(0.95, 0.80, 0.58);
+        float seam = abs(fract(gore) - 0.5) * 2;
+        skin.color *= 1 - 0.30 * smoothstep(0.90, 1.0, seam);
+        skin.bump = float3(0, 0, 0.45 * (1 - seam));
+    }
+    skin.shine = s.look.y;
+    skin.fur = s.look.z;
+    skin.clear = s.v.w;
+    skin.grain = at;
+    return skin;
+}
+
+static Skin skin(float3 p, float3 n, constant Shape *shapes, thread const Near &near) {
+    Skin mixed;
+    float d = 1e3;
+    for (uint i = 0; i < near.count; i++) {
+        constant Shape &s = shapes[near.index[i]];
+        float e = distanceTo(p, s), k = s.belly.w;
+        // Colors run into each other over a shorter way than shapes do.
+        float h = k < 0.0005 ? step(e, d) : clamp(0.5 + 0.5 * (d - e) / (k * 0.55), 0.0, 1.0);
+        if (h > 0.001) {
+            Skin one = skinOf(p, n, s);
+            if (i == 0 || h > 0.999) mixed = one;
+            else {
+                mixed.color = mix(mixed.color, one.color, h);
+                mixed.shine = mix(mixed.shine, one.shine, h);
+                mixed.fur = mix(mixed.fur, one.fur, h);
+                mixed.clear = mix(mixed.clear, one.clear, h);
+                mixed.bump = mix(mixed.bump, one.bump, h);
+                if (h > 0.5) mixed.grain = one.grain;
+            }
+        }
+        d = k < 0.0005 ? min(d, e) : mix(d, e, clamp(0.5 + 0.5 * (d - e) / k, 0.0, 1.0)) - k * clamp(0.5 + 0.5 * (d - e) / k, 0.0, 1.0) * (1 - clamp(0.5 + 0.5 * (d - e) / k, 0.0, 1.0));
+    }
+    return mixed;
+}
+
+fragment float4 livingSkin(Corner in [[stage_in]], constant Shape *shapes [[buffer(0)]], constant Scene &scene [[buffer(1)]]) {
+    float2 place = in.place;
+    float pixel = scene.ground.w;
+
+    // Only the few shapes this pixel could touch matter from here on.
+    Near near;
+    near.count = 0;
+    float front = -1e3, rear = 1e3, fluff = 0;
+    for (uint i = 0; i < uint(scene.sky.w) && near.count < 16; i++) {
+        constant Shape &s = shapes[i];
+        float reach, z0, z1;
+        if (s.back.w < 0.5) {
+            float2 ba = s.b.xy - s.a.xy, pa = place - s.a.xy;
+            float t = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
+            reach = length(pa - ba * t) - max(s.a.w, s.b.w);
+            float r = max(s.a.w, s.b.w);
+            z0 = max(s.a.z, s.b.z) + r; z1 = min(s.a.z, s.b.z) - r;
+        } else if (s.back.w > 1.5 && s.back.w < 2.5) {
+            // Boxes can be very long, so only by how far up and across they are.
+            float2 size = abs(s.u.xy) * s.b.x + abs(s.v.xy) * s.b.y + abs(cross(s.u.xyz, s.v.xyz).xy) * s.b.z;
+            float deep = abs(s.u.z) * s.b.x + abs(s.v.z) * s.b.y + abs(cross(s.u.xyz, s.v.xyz).z) * s.b.z;
+            float2 off = abs(place - s.a.xy) - size;
+            reach = max(off.x, off.y);
+            z0 = s.a.z + deep; z1 = s.a.z - deep;
+        } else {
+            float r = s.back.w > 2.5 ? length(float2(max(s.b.x, s.b.y), s.b.z)) : max(s.b.x, max(s.b.y, s.b.z));
+            reach = length(place - s.a.xy) - r;
+            z0 = s.a.z + r; z1 = s.a.z - r;
+        }
+        if (reach < s.belly.w * 0.5 + s.look.z + 0.012) {
+            near.index[near.count++] = i;
+            front = max(front, z0); rear = min(rear, z1);
+            fluff = max(fluff, s.look.z);
+        }
+    }
+    // The shadow under its feet, for wherever the animal itself isn't.
+    float2 spot = (place - float2(0.015, 0)) / float2(scene.place.y, scene.place.y * 0.15);
+    float dim = scene.place.x * 0.46 * exp(-2.4 * dot(spot, spot));
+    float4 shadow = float4(float3(0.16, 0.08, 0.03) * dim, dim);
+    if (near.count == 0) return shadow;
+
+    float3 p = float3(place, front + 0.03);
+    float closest = 1e3, closestZ = p.z;
+    bool hit = false;
+    for (int step = 0; step < 44; step++) {
+        float d = field(p, shapes, near);
+        if (d < closest) { closest = d; closestZ = p.z; }
+        if (d < 0.0009) { hit = true; break; }
+        p.z -= max(d * 0.86, 0.0012);
+        if (p.z < rear - 0.03) break;
+    }
+
+    // Just past the edge there are still hairs.
+    float cover = 1;
+    if (!hit) {
+        float soft = max(fluff, pixel * 0.7);
+        if (closest > soft) return shadow;
+        p.z = closestZ;
+        float hair = noise(float2(place.x * 0.8 + place.y * 0.6, place.y * 0.8 - place.x * 0.6) * float2(150, 60));
+        cover = 1 - smoothstep(0.0, soft * (fluff > pixel ? 0.35 + 0.65 * hair : 1.0), closest);
+        if (cover < 0.01) return shadow;
+    }
+
+    const float2 e = float2(1, -1) * 0.0035;
+    float3 n = normalize(e.xyy * field(p + e.xyy, shapes, near) + e.yyx * field(p + e.yyx, shapes, near) + e.yxy * field(p + e.yxy, shapes, near) + e.xxx * field(p + e.xxx, shapes, near));
+    Skin skin = ::skin(p, n, shapes, near);
+
+    n = normalize(n + skin.bump);
+    // Fur catches light in streaks that lie along the limb.
+    float furry = saturate(skin.fur * 70);
+    float strand = noise(skin.grain * float2(26, 13)) * 0.6 + noise(skin.grain * float2(60, 31) + 7) * 0.4;
+    n = normalize(n + furry * 0.30 * float3(strand - 0.5, (noise(skin.grain * float2(31, 17) + 3) - 0.5), 0));
+    float3 color = skin.color * mix(1.0, 0.78 + 0.44 * strand, furry);
+
+    float3 light = normalize(scene.light.xyz);
+    float open = saturate(field(p + n * 0.045, shapes, near) / 0.045), openWide = saturate(field(p + n * 0.11, shapes, near) / 0.11);
+    float occlusion = mix(0.35, 1.0, open * 0.55 + openWide * 0.45);
+    float sun = saturate((dot(n, light) + 0.22) / 1.22);
+    float lit = saturate(field(p + light * 0.05, shapes, near) / 0.028) * 0.55 + 0.45;
+    float3 shade = scene.warm.xyz * scene.light.w * sun * sun * lit + mix(scene.ground.xyz, scene.sky.xyz, n.y * 0.5 + 0.5) * occlusion;
+    float rim = pow(1 - saturate(n.z), 3.0) * saturate(0.35 + n.y);
+    color = color * shade + color * scene.warm.xyz * rim * (0.35 + 0.5 * furry);
+    float3 halfway = normalize(light + float3(0, 0, 1));
+    color += skin.shine * pow(saturate(dot(n, halfway)), mix(18.0, 90.0, saturate(skin.shine))) * scene.warm.xyz;
+    color = pow(saturate(color), 1 / 2.2);
+    float alpha = cover * (1 - skin.clear);
+    if (scene.place.w > 0.5) {
+        // Under water it goes blue, and is soon lost from sight.
+        float deep = scene.place.z - place.y;
+        float under = smoothstep(-0.004, 0.012, deep);
+        color = mix(color, float3(0.16, 0.52, 0.64), under * 0.62);
+        alpha *= mix(1.0, 0.55 * exp(-6.0 * max(deep, 0.0)), under);
+    }
+    return float4(color * alpha, alpha) + shadow * (1 - alpha);
+}
+
+// MARK: Land
+
+struct Land {
+    float4 size;   // width and height in icons, slope of the view, how many ranges
+    float4 kind;   // 0 rock or 1 sand, number of points along a range, unused, seed
+    float4 light;
+};
+
+static float rough(float2 p, int layers, bool sharp) {
+    float sum = 0, scale = 0.5;
+    for (int i = 0; i < layers; i++) {
+        float n = noise(p);
+        sum += scale * (sharp ? 1 - abs(2 * n - 1) : n);
+        p = float2(0.8 * p.x - 0.6 * p.y, 0.6 * p.x + 0.8 * p.y) * 2.07 + 11.3;
+        scale *= 0.5;
+    }
+    return sum;
+}
+
+/// How high the ground is, and which range it belongs to. Ranges stand one behind another.
+static float2 landAt(float2 p, constant Land &land, constant float *crests, int layers) {
+    float best = -1;
+    float which = 0;
+    int ranges = int(land.size.w), points = int(land.kind.y);
+    for (int r = 0; r < ranges; r++) {
+        float along = clamp(p.x / land.size.x, 0.0, 1.0) * (points - 1);
+        int i = min(int(along), points - 2);
+        float crest = mix(crests[r * points + i], crests[r * points + i + 1], along - i);
+        float z = -1.15 * r, height;
+        if (land.kind.x > 0.5) {
+            // Sand: the crest winds toward you and away, sharp on top, the lee side steeper.
+            float wind = 0.62 * sin(p.x * 0.667 - 0.9 + r * 2.0) + 0.20 * sin(p.x * 1.41 + r), d = p.y - z - wind;
+            float fall = d > 0 ? pow(saturate(1 - d / 1.9), 1.25) : pow(saturate(1 + d / 0.95), 1.2);
+            height = crest * fall + 0.05 * (rough(float2(p.x * 0.7, p.y * 0.9) + r * 5, 2, false) - 0.4) * fall;
+        } else {
+            float d = p.y - z, wander = 0.34 * (noise(float2(p.x * 0.8 + r * 7, 1.5)) - 0.5);
+            float fall = saturate(1 - abs(d - wander) / (d > 0 ? 1.85 : 1.0));
+            // Spurs run down from the top, so the detail grows away from the crest.
+            float spurs = rough(float2(p.x * 1.05 + r * 9.0 + land.kind.w, p.y * 0.62), layers, true) - 0.55;
+            height = crest * fall + spurs * 0.52 * crest * sqrt(fall) * (1 - 0.66 * fall);
+        }
+        if (height > best) { best = height; which = r; }
+    }
+    return float2(best, which);
+}
+
+fragment float4 livingLand(Corner in [[stage_in]], constant Land &land [[buffer(2)]], constant float *crests [[buffer(3)]], constant Scene &scene [[buffer(1)]]) {
+    float tilt = land.size.z, c = cos(tilt), s = sin(tilt);
+    float2 screen = in.place;
+    float3 away = float3(0, -s, -c), up = float3(0, c, -s);
+    float nearest = 1.9, farthest = -1.15 * (land.size.w - 1) - 1.2;
+    // From just in front of the nearest slope, looking slightly down.
+    float3 p = float3(screen.x, 0, 0) + up * screen.y;
+    p -= away * ((nearest - p.z) / c);
+    float last = p.y - landAt(p.xz, land, crests, 3).x;
+    bool hit = false;
+    float stride = 0.05;
+    for (int i = 0; i < 90; i++) {
+        float3 next = p + away * stride;
+        float over = next.y - landAt(next.xz, land, crests, 3).x;
+        if (over < 0) {
+            float a = 0, b = stride;
+            for (int j = 0; j < 7; j++) { float m = (a + b) * 0.5; float3 q = p + away * m; if (q.y < landAt(q.xz, land, crests, 3).x) b = m; else a = m; }
+            p += away * b;
+            hit = true;
+            break;
+        }
+        p = next;
+        last = over;
+        if (p.z < farthest) break;
+    }
+    if (!hit) return 0;
+    // Thin air at the foot of either end.
+    float ends = smoothstep(0.0, 0.7, min(p.x, land.size.x - p.x));
+    if (p.y < 0.004) return 0;
+
+    bool sand = land.kind.x > 0.5;
+    int fine = sand ? 3 : 5;
+    float e = sand ? 0.012 : 0.022;
+    float2 here = landAt(p.xz, land, crests, fine);
+    float3 n = normalize(float3(here.x - landAt(p.xz + float2(e, 0), land, crests, fine).x, e, here.x - landAt(p.xz + float2(0, e), land, crests, fine).x));
+    float3 light = normalize(land.light.xyz), color;
+    if (sand) {
+        // Ripples across the wind, finer than the dune itself.
+        float ripple = sin((p.x * 0.35 + p.z + 0.22 * noise(p.xz * 1.6)) * 58 + 5 * noise(p.xz * 2.3));
+        n = normalize(n + float3(0.02, 0, 0.10) * ripple * smoothstep(0.35, 0.9, n.y));
+        color = mix(float3(0.64, 0.28, 0.12), float3(0.78, 0.385, 0.18), noise(p.xz * 3.0)) * (0.94 + 0.10 * noise(p.xz * 90));
+    } else {
+        float3 rock = mix(float3(0.120, 0.112, 0.128), float3(0.265, 0.235, 0.230), noise(p.xz * 4 + 3));
+        // Woods at the foot, bare rock above them, and snow only where it is high and not too steep.
+        float3 woods = mix(float3(0.018, 0.058, 0.036), float3(0.060, 0.125, 0.048), noise(p.xz * 26)) * (0.55 + 0.9 * noise(p.xz * 60));
+        rock = mix(woods, rock, smoothstep(0.62, 0.98, here.x + 0.22 * noise(p.xz * 5)));
+        float line = 1.12 + 0.26 * (noise(p.xz * 2.6) - 0.5) + 0.20 * (noise(p.xz * 9) - 0.5);
+        float snow = smoothstep(line - 0.05, line + 0.07, here.x) * smoothstep(0.20, 0.42, n.y);
+        color = mix(rock, float3(0.72, 0.79, 0.93), snow);
+    }
+    // The sun, and whether another slope is in its way.
+    float sun = saturate(dot(n, light)), shadow = 1;
+    for (int i = 1; i < 14; i++) {
+        float3 q = p + light * (0.055 * i);
+        shadow = min(shadow, saturate(1 + (q.y - landAt(q.xz, land, crests, 3).x) * 14 / (0.4 + 0.12 * i)));
+    }
+    float3 warm = sand ? float3(1.0, 0.86, 0.66) : float3(1.0, 0.84, 0.72), sky = sand ? float3(0.56, 0.38, 0.56) : float3(0.46, 0.58, 0.90);
+    color *= warm * (sand ? 2.0 : 1.7) * sun * mix(0.10, 1.0, shadow) + sky * (sand ? 0.30 + 0.34 * n.y : 0.42 + 0.46 * n.y);
+    // Further away is paler.
+    float far = saturate(here.y / 2.5 + max(0.0, -p.z) * 0.12);
+    color = mix(color, sand ? float3(0.86, 0.46, 0.36) : float3(0.56, 0.62, 0.84), far * (sand ? 0.45 : 0.50));
+    color = pow(saturate(color), 1 / 2.2);
+    return float4(color * ends, ends);
+}
+
+// MARK: Sea
+
+struct Sea { float4 size; float4 when; }; // width, height of the picture, height of the water, unused; time
+
+static float swell(float x, float t) { return 0.045 * sin(x * 1.70 + t * 0.95) + 0.026 * sin(x * 3.13 - t * 1.35 + 1.0) + 0.012 * sin(x * 6.7 + t * 2.1); }
+
+/// Light gathered by the ripples above: a net that never stops moving.
+static float net(float2 p, float t) {
+    float sum = 0;
+    float2 q = p;
+    for (int i = 0; i < 3; i++) {
+        q += float2(sin(q.y * 1.7 + t * (0.7 + 0.2 * i)), cos(q.x * 1.9 - t * (0.6 + 0.15 * i))) * 0.55;
+        sum += 1 / (0.08 + abs(sin(q.x * 2.1) + cos(q.y * 2.3)));
+    }
+    return saturate(sum * 0.055);
+}
+
+/// A slab of sea, cut away in front: its surface seen from a little above, and into the water below.
+fragment float4 livingSea(Corner in [[stage_in]], constant Sea &sea [[buffer(2)]]) {
+    float2 p = in.place;
+    float t = sea.when.x, level = sea.size.z, deep = 0.20;
+    float front = level - 0.06 + swell(p.x, t), rear = front + deep + 0.5 * (swell(p.x * 1.3 + 4, t * 0.9) - swell(p.x, t));
+    float ends = smoothstep(0.0, 1.7, min(p.x, sea.size.x - p.x));
+    float pixel = max(fwidth(p.y), 0.002);
+    float above = smoothstep(rear + pixel, rear - pixel, p.y);
+    if (above * ends < 0.004) return 0;
+    float3 color;
+    float alpha;
+    if (p.y > front) {
+        // The surface, foreshortened: sky on its far side, green glass on its near side, sun on the crests.
+        float back = (p.y - front) / max(rear - front, 0.01);
+        float2 w = float2(p.x * 2.6, back * 3.2 + p.x * 0.4);
+        float a = noise(w * 1.6 + float2(t * 0.55, -t * 0.35)) + 0.5 * noise(w * 3.7 + float2(-t * 0.8, t * 0.5));
+        float b = noise(w * 1.6 + float2(t * 0.55 + 0.06, -t * 0.35)) + 0.5 * noise(w * 3.7 + float2(-t * 0.8 + 0.12, t * 0.5));
+        float slope = (a - b) * 6;
+        color = mix(float3(0.16, 0.62, 0.68), float3(0.66, 0.90, 0.95), saturate(0.18 + 0.72 * back + slope * 0.55));
+        color += pow(saturate(slope * 1.35 + 0.30), 7.0) * 0.85;
+        color = mix(color, float3(1), smoothstep(0.80, 1.0, back) * 0.35);
+        alpha = 0.95;
+    } else {
+        float down = front - p.y, light = exp(-1.7 * down);
+        color = mix(float3(0.010, 0.16, 0.30), float3(0.06, 0.46, 0.58), light);
+        color += net(p * float2(1.5, 2.6) + float2(0, t * 0.05), t * 0.8) * float3(0.30, 0.50, 0.46) * light * light * 0.62;
+        // Shafts of sun, leaning the way it shines.
+        float shaft = noise(float2((p.x + down * 0.55) * 2.6 - t * 0.10, 2.0)) * noise(float2((p.x + down * 0.55) * 6.1 + t * 0.07, 7.0));
+        color += shaft * float3(0.30, 0.44, 0.40) * light;
+        alpha = 0.93;
+        // The cut edge catches the light, with a little foam riding on it.
+        float rim = exp(-pow(down / 0.020, 2.0));
+        color = mix(color, float3(0.95, 1.0, 1.0), rim * (0.60 + 0.40 * noise(float2(p.x * 7 + t * 0.6, t * 0.3))));
+    }
+    color = pow(saturate(color), 1 / 2.2);
+    alpha *= above * ends;
+    return float4(color * alpha, alpha);
+}
